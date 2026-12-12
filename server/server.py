@@ -71,10 +71,7 @@ class ChatRoomServer:
             self.release_username(username, handler)
         with self._connections_lock:
             self._connections.discard(handler)
-        try:
-            handler.connection.close()
-        except OSError:
-            pass
+        handler.close()
 
     def _ssl_context(self):
         context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
@@ -102,12 +99,17 @@ class ChatRoomServer:
                     connection, address = server_socket.accept()
                 except socket.timeout:
                     continue
+                except OSError:
+                    if self._running:
+                        raise
+                    break
                 connection.settimeout(600)
                 if ssl_context:
                     try:
                         connection = ssl_context.wrap_socket(
                             connection,
                             server_side=True,
+                            do_handshake_on_connect=False,
                         )
                     except ssl.SSLError as error:
                         print(f"Error TLS con {address}: {error}")
@@ -136,6 +138,10 @@ class ChatRoomServer:
                 self._socket.close()
             except OSError:
                 pass
+        with self._connections_lock:
+            connections = list(self._connections)
+        for handler in connections:
+            handler.close()
 
 
 def parse_args():

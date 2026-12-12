@@ -10,7 +10,7 @@ El login obtiene el salt e iteraciones almacenados, deriva nuevamente el hash y 
 
 ## Bloqueo
 
-Después de cinco intentos fallidos, por defecto, la cuenta se bloquea durante 60 segundos. Los límites se encuentran en `server/config.py` y pueden modificarse mediante variables de entorno.
+Después de cinco intentos fallidos, por defecto, la cuenta se bloquea durante 60 segundos. Al expirar el bloqueo, el contador se reinicia antes de evaluar el siguiente intento; por tanto, un nuevo ciclo requiere otros cinco fallos. Un login correcto también reinicia el contador. Los límites se encuentran en `server/config.py` y pueden modificarse mediante variables de entorno.
 
 ## Validaciones
 

@@ -54,7 +54,12 @@ class AuthManager:
                 if lock_time > now:
                     return False, "Cuenta bloqueada temporalmente", None
             except ValueError:
-                pass
+                lock_time = now
+
+            if lock_time <= now:
+                self.database.reset_failed_attempts(username)
+                user["failed_attempts"] = 0
+                user["locked_until"] = None
 
         valid = verify_password(
             password,

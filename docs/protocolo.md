@@ -34,7 +34,8 @@ La longitud máxima de una trama es 64 KiB y la longitud máxima del texto de me
 - `USER_JOINED`: usuario entró a una sala.
 - `USER_LEFT`: usuario salió de una sala.
 - `ROOM_LIST`: lista de salas y número de integrantes.
-- `SERVER_NOTICE`: aviso del servidor.
+
+`SERVER_NOTICE` no forma parte de los mensajes emitidos por esta versión: el servidor no lo utiliza. Los avisos de actividad de sala se representan con `USER_JOINED` y `USER_LEFT`.
 
 ## Códigos de error
 

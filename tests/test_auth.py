@@ -1,6 +1,8 @@
 import tempfile
 import unittest
+from datetime import datetime as RealDateTime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from ChatRoom.server.auth import AuthManager
 from ChatRoom.server.database import Database
@@ -34,6 +36,55 @@ class AuthTests(unittest.TestCase):
         valid, message, _ = self.auth.login("aline", "contraseñaSegura")
         self.assertFalse(valid)
         self.assertIn("bloqueada", message)
+
+    def test_expired_lock_resets_failed_attempt_counter(self):
+        self.auth.register("aline", "contraseñaSegura")
+        current_time = [RealDateTime(2026, 12, 12, tzinfo=timezone.utc)]
+
+        class FakeDateTime:
+            @staticmethod
+            def now(tz=None):
+                return current_time[0]
+
+            @staticmethod
+            def fromisoformat(value):
+                return RealDateTime.fromisoformat(value)
+
+        with patch("ChatRoom.server.auth.datetime", FakeDateTime):
+            for _ in range(5):
+                valid, _, status = self.auth.login("aline", "incorrecta")
+                self.assertFalse(valid)
+            self.assertEqual(status, "locked")
+
+            current_time[0] += timedelta(seconds=59)
+            valid, _, _ = self.auth.login("aline", "contraseñaSegura")
+            self.assertFalse(valid)
+            self.assertEqual(
+                self.database.get_user("aline")["failed_attempts"],
+                5,
+            )
+
+            current_time[0] += timedelta(seconds=1)
+            valid, _, status = self.auth.login("aline", "incorrecta")
+            self.assertFalse(valid)
+            self.assertIsNone(status)
+            self.assertEqual(
+                self.database.get_user("aline")["failed_attempts"],
+                1,
+            )
+            self.assertIsNone(self.database.get_user("aline")["locked_until"])
+
+            for _ in range(4):
+                valid, _, status = self.auth.login("aline", "incorrecta")
+                self.assertFalse(valid)
+            self.assertEqual(status, "locked")
+
+            current_time[0] += timedelta(seconds=60)
+            valid, _, _ = self.auth.login("aline", "contraseñaSegura")
+            self.assertTrue(valid)
+            user = self.database.get_user("aline")
+            self.assertEqual(user["failed_attempts"], 0)
+            self.assertIsNone(user["locked_until"])
 
     def test_username_and_password_validation(self):
         self.assertFalse(self.auth.validate_username("x"))

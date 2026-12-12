@@ -1,12 +1,14 @@
+import queue
 import socket
+import ssl
 import threading
 
-from .config import MAX_FRAME_BYTES, MAX_MESSAGE_LENGTH
+from .config import MAX_FRAME_BYTES, MAX_MESSAGE_LENGTH, MAX_PENDING_MESSAGES
 from .protocol import (
     ERROR_CODES,
     decode_message,
+    encode_message,
     error_message,
-    server_notice,
     success_message,
 )
 
@@ -21,11 +23,20 @@ class ClientHandler:
         self.state = "CONNECTED"
         self.username = None
         self.current_room = None
-        self._send_lock = threading.Lock()
         self._rx_buffer = bytearray()
+        self._outgoing = queue.Queue(maxsize=MAX_PENDING_MESSAGES)
+        self._closed = threading.Event()
 
     def run(self):
         try:
+            if isinstance(self.connection, ssl.SSLSocket):
+                self.connection.do_handshake()
+            writer = threading.Thread(
+                target=self._write_messages,
+                name=f"ChatRoom-writer-{self.address[0]}:{self.address[1]}",
+                daemon=True,
+            )
+            writer.start()
             while True:
                 raw = self._read_frame()
                 if raw is None:
@@ -34,12 +45,13 @@ class ClientHandler:
                     message = decode_message(raw)
                     should_continue = self._handle_message(message)
                     if not should_continue:
+                        self._outgoing.join()
                         break
                 except UnicodeDecodeError:
                     self.send(error_message(ERROR_CODES["BAD_FORMAT"], "Codificación UTF-8 inválida"))
                 except ValueError as error:
                     self.send(error_message(ERROR_CODES["BAD_FORMAT"], str(error)))
-        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, socket.timeout):
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError, ValueError):
             pass
         finally:
             self.server.disconnect_handler(self)
@@ -62,15 +74,50 @@ class ClientHandler:
             self._rx_buffer.extend(chunk)
 
     def send(self, message):
-        import json
+        try:
+            payload = encode_message(message)
+            self._outgoing.put_nowait(payload)
+            return True
+        except queue.Full:
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return False
 
-        payload = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-        with self._send_lock:
+    def _write_messages(self):
+        while not self._closed.is_set():
+            try:
+                payload = self._outgoing.get(timeout=0.25)
+            except queue.Empty:
+                continue
             try:
                 self.connection.sendall(payload)
-                return True
-            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-                return False
+            except OSError:
+                self.close()
+                self._discard_queued_messages()
+                return
+            finally:
+                self._outgoing.task_done()
+
+    def _discard_queued_messages(self):
+        while True:
+            try:
+                self._outgoing.get_nowait()
+            except queue.Empty:
+                return
+            self._outgoing.task_done()
+
+    def close(self):
+        self._closed.set()
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.connection.close()
+        except OSError:
+            pass
 
     def _handle_message(self, message):
         if message.get("type") != "COMMAND":
