@@ -3,7 +3,15 @@ import socket
 import ssl
 import threading
 
-from .config import MAX_FRAME_BYTES, MAX_MESSAGE_LENGTH, MAX_PENDING_MESSAGES
+from .config import (
+    MAX_FRAME_BYTES,
+    MAX_MESSAGE_LENGTH,
+    MAX_PENDING_MESSAGES,
+    PASSWORD_MAX_LENGTH,
+    PASSWORD_MIN_LENGTH,
+    USERNAME_MAX_LENGTH,
+    USERNAME_MIN_LENGTH,
+)
 from .protocol import (
     ERROR_CODES,
     decode_message,
@@ -48,9 +56,17 @@ class ClientHandler:
                         self._outgoing.join()
                         break
                 except UnicodeDecodeError:
-                    self.send(error_message(ERROR_CODES["BAD_FORMAT"], "Codificación UTF-8 inválida"))
+                    self.send(error_message(
+                        ERROR_CODES["BAD_FORMAT"],
+                        reason="La trama no contiene texto UTF-8 válido.",
+                        details=["La solicitud no pudo decodificarse."],
+                    ))
                 except ValueError as error:
-                    self.send(error_message(ERROR_CODES["BAD_FORMAT"], str(error)))
+                    self.send(error_message(
+                        ERROR_CODES["BAD_FORMAT"],
+                        reason="La trama no es un objeto JSON válido.",
+                        details=[str(error)],
+                    ))
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError, ValueError):
             pass
         finally:
@@ -121,13 +137,19 @@ class ClientHandler:
 
     def _handle_message(self, message):
         if message.get("type") != "COMMAND":
-            self.send(error_message(ERROR_CODES["BAD_FORMAT"], "Se esperaba type=COMMAND"))
+            self.send(error_message(
+                ERROR_CODES["BAD_FORMAT"],
+                reason="El servidor esperaba una solicitud con type=COMMAND.",
+            ))
             return True
 
         command = message.get("command")
         data = message.get("data")
         if not isinstance(command, str) or not isinstance(data, dict):
-            self.send(error_message(ERROR_CODES["BAD_FORMAT"], "Comando o datos inválidos"))
+            self.send(error_message(
+                ERROR_CODES["BAD_FORMAT"],
+                reason="El campo command debe ser texto y data debe ser un objeto JSON.",
+            ))
             return True
 
         handlers = {
@@ -143,48 +165,113 @@ class ClientHandler:
         }
         handler = handlers.get(command.upper())
         if handler is None:
-            self.send(error_message(ERROR_CODES["UNKNOWN_COMMAND"], "Comando desconocido"))
+            self.send(error_message(
+                ERROR_CODES["UNKNOWN_COMMAND"],
+                details=[f"Comando recibido: {command}"],
+            ))
             return True
         return handler(data)
 
     def _require_authenticated(self):
         if self.state not in ("AUTHENTICATED", "IN_ROOM"):
-            self.send(error_message(ERROR_CODES["NOT_AUTHENTICATED"], "Usuario no autenticado"))
+            self.send(error_message(ERROR_CODES["NOT_AUTHENTICATED"]))
             return False
         return True
 
     def _register(self, data):
         if self.state != "CONNECTED":
-            self.send(error_message(ERROR_CODES["ALREADY_AUTHENTICATED"], "Debe cerrar sesión"))
+            self.send(error_message(ERROR_CODES["ALREADY_AUTHENTICATED"]))
             return True
         username = data.get("username")
         password = data.get("password")
-        success, message = self.auth_manager.register(username, password)
+
+        if not self.auth_manager.validate_username(username):
+            if not isinstance(username, str) or not username:
+                reason = "El nombre de usuario es obligatorio y no puede estar vacío."
+            elif len(username) < USERNAME_MIN_LENGTH:
+                reason = (
+                    f"El nombre tiene {len(username)} caracteres; "
+                    f"el mínimo es {USERNAME_MIN_LENGTH}."
+                )
+            elif len(username) > USERNAME_MAX_LENGTH:
+                reason = (
+                    f"El nombre tiene {len(username)} caracteres; "
+                    f"el máximo es {USERNAME_MAX_LENGTH}."
+                )
+            else:
+                reason = "El nombre contiene caracteres no permitidos."
+            details = [
+                f"Longitud permitida: {USERNAME_MIN_LENGTH} a {USERNAME_MAX_LENGTH} caracteres.",
+                "Usa únicamente letras ASCII, números, guion (-) o guion bajo (_).",
+            ]
+            if isinstance(username, str):
+                details.append(f"Longitud recibida: {len(username)} caracteres.")
+            self.send(error_message(
+                ERROR_CODES["INVALID_DATA"],
+                error="INVALID_USERNAME",
+                message="El nombre de usuario no cumple los requisitos.",
+                reason=reason,
+                details=details,
+                solution="Corrige el nombre de usuario e inténtalo nuevamente.",
+            ))
+            return True
+
+        if not self.auth_manager.validate_password(password):
+            if not isinstance(password, str) or not password:
+                reason = "La contraseña es obligatoria y no puede estar vacía."
+            elif len(password) < PASSWORD_MIN_LENGTH:
+                reason = (
+                    f"La contraseña tiene {len(password)} caracteres; "
+                    f"el mínimo es {PASSWORD_MIN_LENGTH}."
+                )
+            else:
+                reason = (
+                    f"La contraseña tiene {len(password)} caracteres; "
+                    f"el máximo es {PASSWORD_MAX_LENGTH}."
+                )
+            details = [
+                f"Debe contener entre {PASSWORD_MIN_LENGTH} y {PASSWORD_MAX_LENGTH} caracteres.",
+            ]
+            if isinstance(password, str):
+                details.append(f"Longitud recibida: {len(password)} caracteres.")
+            self.send(error_message(
+                ERROR_CODES["INVALID_DATA"],
+                error="INVALID_PASSWORD",
+                message="La contraseña no cumple los requisitos.",
+                reason=reason,
+                details=details,
+                solution="Corrige la contraseña e inténtalo nuevamente.",
+            ))
+            return True
+
+        success, _ = self.auth_manager.register(username, password)
         if not success:
-            code = ERROR_CODES["USER_EXISTS"] if "registrado" in message else ERROR_CODES["INVALID_DATA"]
-            self.send(error_message(code, message))
+            self.send(error_message(ERROR_CODES["USER_EXISTS"]))
         else:
-            self.send(success_message(message))
+            self.send(success_message("Usuario registrado correctamente"))
         return True
 
     def _login(self, data):
         if self.state != "CONNECTED":
-            self.send(error_message(ERROR_CODES["ALREADY_AUTHENTICATED"], "Sesión ya iniciada"))
+            self.send(error_message(ERROR_CODES["ALREADY_AUTHENTICATED"]))
             return True
         username = data.get("username")
         password = data.get("password")
         if not isinstance(username, str) or not isinstance(password, str):
-            self.send(error_message(ERROR_CODES["BAD_FORMAT"], "Credenciales inválidas"))
+            self.send(error_message(
+                ERROR_CODES["BAD_FORMAT"],
+                reason="Los campos username y password deben ser texto.",
+            ))
             return True
         if not self.server.reserve_username(username, self):
-            self.send(error_message(ERROR_CODES["ALREADY_CONNECTED"], "Usuario ya conectado"))
+            self.auth_manager.verify_unavailable_login(username, password)
+            self.send(error_message(ERROR_CODES["BAD_CREDENTIALS"]))
             return True
 
-        success, message, status = self.auth_manager.login(username, password)
+        success, message, _status = self.auth_manager.login(username, password)
         if not success:
             self.server.release_username(username, self)
-            code = ERROR_CODES["LOGIN_LOCKED"] if status == "locked" else ERROR_CODES["BAD_CREDENTIALS"]
-            self.send(error_message(code, message))
+            self.send(error_message(ERROR_CODES["BAD_CREDENTIALS"]))
         else:
             self.username = username
             self.state = "AUTHENTICATED"
@@ -212,7 +299,14 @@ class ClientHandler:
             return True
         name = data.get("name")
         if not self.room_manager.create_room(name):
-            self.send(error_message(ERROR_CODES["INVALID_DATA"], "Sala inválida o ya existente"))
+            self.send(error_message(
+                ERROR_CODES["INVALID_DATA"],
+                error="INVALID_ROOM_NAME",
+                message="No se pudo crear la sala.",
+                reason="El nombre está vacío, no es texto o ya está en uso.",
+                details=[],
+                solution="Elige un nombre de sala válido y no utilizado.",
+            ))
             return True
         self.send(success_message("Sala creada", {"name": name.strip()}))
         return True
@@ -222,16 +316,22 @@ class ClientHandler:
             return True
         name = data.get("name")
         if not isinstance(name, str):
-            self.send(error_message(ERROR_CODES["BAD_FORMAT"], "Nombre de sala inválido"))
+            self.send(error_message(
+                ERROR_CODES["BAD_FORMAT"],
+                reason="El campo name debe contener texto.",
+            ))
             return True
         if self.current_room:
-            self.send(error_message(ERROR_CODES["ALREADY_IN_ROOM"], "Primero debe salir de la sala actual"))
+            self.send(error_message(ERROR_CODES["ALREADY_IN_ROOM"]))
             return True
         result = self.room_manager.join_room(name, self.username)
         if result == "missing":
-            self.send(error_message(ERROR_CODES["ROOM_NOT_FOUND"], "Sala inexistente"))
+            self.send(error_message(
+                ERROR_CODES["ROOM_NOT_FOUND"],
+                details=[f"Sala solicitada: {name}"],
+            ))
         elif result == "already":
-            self.send(error_message(ERROR_CODES["ALREADY_IN_ROOM"], "Ya pertenece a la sala"))
+            self.send(error_message(ERROR_CODES["ALREADY_IN_ROOM"]))
         else:
             self.current_room = name
             self.state = "IN_ROOM"
@@ -258,7 +358,7 @@ class ClientHandler:
         if not self._require_authenticated():
             return True
         if not self.current_room:
-            self.send(error_message(ERROR_CODES["NOT_IN_ROOM"], "No pertenece a ninguna sala"))
+            self.send(error_message(ERROR_CODES["NOT_IN_ROOM"]))
             return True
         room = self.current_room
         self._leave_room_silently()
@@ -267,14 +367,43 @@ class ClientHandler:
 
     def _message(self, data):
         if self.state != "IN_ROOM" or not self.current_room:
-            self.send(error_message(ERROR_CODES["NOT_IN_ROOM"], "Debe entrar a una sala"))
+            self.send(error_message(ERROR_CODES["NOT_IN_ROOM"]))
             return True
         text = data.get("text")
         if not isinstance(text, str) or not text.strip():
-            self.send(error_message(ERROR_CODES["INVALID_MESSAGE"], "Mensaje vacío"))
+            details = [f"Longitud máxima permitida: {MAX_MESSAGE_LENGTH} caracteres."]
+            if isinstance(text, str):
+                details.append(f"Longitud recibida: {len(text)} caracteres.")
+                reason = "No se puede enviar texto vacío o compuesto solo por espacios."
+                error_name = "EMPTY_MESSAGE"
+                message = "El mensaje está vacío."
+                solution = "Escribe el contenido del mensaje antes de enviarlo."
+            else:
+                reason = "El campo text debe contener una cadena de caracteres."
+                error_name = "INVALID_MESSAGE_TYPE"
+                message = "El texto del mensaje no tiene un formato válido."
+                solution = "Envía el mensaje como texto e inténtalo nuevamente."
+            self.send(error_message(
+                ERROR_CODES["INVALID_MESSAGE"],
+                error=error_name,
+                message=message,
+                reason=reason,
+                details=details,
+                solution=solution,
+            ))
             return True
         if len(text) > MAX_MESSAGE_LENGTH:
-            self.send(error_message(ERROR_CODES["INVALID_MESSAGE"], "Mensaje demasiado largo"))
+            self.send(error_message(
+                ERROR_CODES["INVALID_MESSAGE"],
+                error="MESSAGE_TOO_LONG",
+                message="El mensaje supera el límite permitido.",
+                reason=f"El mensaje contiene {len(text)} caracteres.",
+                details=[
+                    f"Límite permitido: {MAX_MESSAGE_LENGTH} caracteres.",
+                    f"Longitud de tu mensaje: {len(text)} caracteres.",
+                ],
+                solution="Acorta el mensaje e inténtalo nuevamente.",
+            ))
             return True
         self.server.broadcast_room(
             self.current_room,

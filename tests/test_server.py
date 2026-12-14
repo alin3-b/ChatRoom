@@ -167,6 +167,195 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(response["code"], 109)
         sock.close()
 
+    def test_registration_validation_details_and_connection_reuse(self):
+        peer = JsonLinePeer(
+            socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        )
+        try:
+            peer.send_command(
+                "REGISTER",
+                {"username": "ab", "password": "12345678"},
+            )
+            response = peer.receive()
+            self.assertEqual(response["error"], "INVALID_USERNAME")
+            self.assertIn("mínimo es 3", response["reason"])
+
+            peer.send_command(
+                "REGISTER",
+                {"username": "a" * 21, "password": "12345678"},
+            )
+            response = peer.receive()
+            self.assertEqual(response["error"], "INVALID_USERNAME")
+            self.assertIn("máximo es 20", response["reason"])
+
+            peer.send_command("REGISTER", {"username": "", "password": ""})
+            response = peer.receive()
+            self.assertEqual((response["code"], response["error"]), (110, "INVALID_USERNAME"))
+            self.assertIn("obligatorio", response["reason"])
+            self.assertTrue(response["details"])
+            self.assertTrue(response["solution"])
+
+            peer.send_command(
+                "REGISTER",
+                {"username": "aline", "password": ""},
+            )
+            response = peer.receive()
+            self.assertEqual(response["error"], "INVALID_PASSWORD")
+            self.assertIn("obligatoria", response["reason"])
+
+            peer.send_command(
+                "REGISTER",
+                {"username": "aline", "password": "short"},
+            )
+            response = peer.receive()
+            self.assertEqual((response["code"], response["error"]), (110, "INVALID_PASSWORD"))
+            self.assertIn("mínimo es 8", response["reason"])
+            self.assertIn("8 y 64", response["details"][0])
+
+            peer.send_command(
+                "REGISTER",
+                {"username": "aline", "password": "p" * 65},
+            )
+            response = peer.receive()
+            self.assertEqual(response["error"], "INVALID_PASSWORD")
+            self.assertIn("máximo es 64", response["reason"])
+            self.assertIn("65", response["details"][1])
+
+            peer.send_command(
+                "REGISTER",
+                {"username": "aline", "password": "12345678"},
+            )
+            self.assertEqual(peer.receive()["type"], "SUCCESS")
+            peer.send_command(
+                "REGISTER",
+                {"username": "aline", "password": "12345678"},
+            )
+            response = peer.receive()
+            self.assertEqual((response["code"], response["error"]), (102, "USER_ALREADY_REGISTERED"))
+
+            peer.send_command(
+                "LOGIN",
+                {"username": "aline", "password": "12345678"},
+            )
+            self.assertEqual(peer.receive()["type"], "SUCCESS")
+        finally:
+            peer.close()
+
+    def test_login_errors_do_not_disclose_username_existence(self):
+        known = JsonLinePeer(
+            socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        )
+        unknown = JsonLinePeer(
+            socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        )
+        peers = (known, unknown)
+        try:
+            known.send_command(
+                "REGISTER",
+                {"username": "knownuser", "password": "correct-password"},
+            )
+            self.assertEqual(known.receive()["type"], "SUCCESS")
+
+            known.send_command(
+                "LOGIN",
+                {"username": "knownuser", "password": "wrong-password"},
+            )
+            unknown.send_command(
+                "LOGIN",
+                {"username": "missinguser", "password": "wrong-password"},
+            )
+            known_error = known.receive()
+            unknown_error = unknown.receive()
+            self.assertEqual(known_error["code"], 101)
+            self.assertEqual(
+                known_error["message"],
+                "No se pudo iniciar sesión. Las credenciales no son válidas o el "
+                "acceso no está disponible temporalmente. Verifica tus datos e "
+                "intenta nuevamente más tarde.",
+            )
+            self.assert_auth_errors_equal(known_error, unknown_error)
+
+            for attempt in range(4):
+                known.send_command(
+                    "LOGIN",
+                    {"username": "knownuser", "password": "wrong-password"},
+                )
+                locked_error = known.receive()
+                self.assert_auth_errors_equal(known_error, locked_error)
+                self.assertEqual(
+                    self.server.database.get_user("knownuser")["failed_attempts"],
+                    attempt + 2,
+                )
+
+            locked_user = self.server.database.get_user("knownuser")
+            self.assertIsNotNone(locked_user["locked_until"])
+            self.assertEqual(locked_user["failed_attempts"], 5)
+
+            known.send_command(
+                "LOGIN",
+                {"username": "knownuser", "password": "correct-password"},
+            )
+            blocked_correct_password = known.receive()
+            self.assert_auth_errors_equal(known_error, blocked_correct_password)
+            self.assertEqual(
+                self.server.database.get_user("knownuser")["failed_attempts"],
+                5,
+            )
+
+            active = self.connect_client("activeuser")
+            self.addCleanup(active.close)
+            unknown.send_command(
+                "LOGIN",
+                {"username": "activeuser", "password": "wrong-password"},
+            )
+            active_error = unknown.receive()
+            self.assert_auth_errors_equal(known_error, active_error)
+        finally:
+            for peer in peers:
+                peer.close()
+
+    def assert_auth_errors_equal(self, expected, actual):
+        self.assertEqual(actual["type"], "ERROR")
+        self.assertEqual(actual["code"], 101)
+        self.assertEqual(actual, expected)
+
+    def test_message_validation_details_and_recovery(self):
+        peer = JsonLinePeer(
+            socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        )
+        try:
+            peer.send_command(
+                "REGISTER",
+                {"username": "msguser", "password": "12345678"},
+            )
+            self.assertEqual(peer.receive()["type"], "SUCCESS")
+            peer.send_command(
+                "LOGIN",
+                {"username": "msguser", "password": "12345678"},
+            )
+            self.assertEqual(peer.receive()["type"], "SUCCESS")
+            peer.send_command("JOIN_ROOM", {"name": "general"})
+            self.assertEqual(peer.receive()["type"], "SUCCESS")
+
+            peer.send_command("MESSAGE", {"text": ""})
+            empty_error = peer.receive()
+            self.assertEqual((empty_error["code"], empty_error["error"]), (108, "EMPTY_MESSAGE"))
+            self.assertTrue(empty_error["solution"])
+
+            peer.send_command("MESSAGE", {"text": "x" * 501})
+            long_error = peer.receive()
+            self.assertEqual((long_error["code"], long_error["error"]), (108, "MESSAGE_TOO_LONG"))
+            self.assertIn("500", long_error["details"][0])
+            self.assertIn("501", long_error["details"][1])
+
+            valid_text = "x" * 500
+            peer.send_command("MESSAGE", {"text": valid_text})
+            delivered = peer.receive()
+            self.assertEqual(delivered["type"], "MESSAGE")
+            self.assertEqual(delivered["text"], valid_text)
+        finally:
+            peer.close()
+
     def test_chat_client_receives_without_user_input(self):
         first = ChatClient("127.0.0.1", self.port)
         second = ChatClient("127.0.0.1", self.port)

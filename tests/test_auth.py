@@ -5,7 +5,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ChatRoom.server.auth import AuthManager
+from ChatRoom.server.config import PBKDF2_ITERATIONS, LOGIN_LOCK_SECONDS
 from ChatRoom.server.database import Database
+from ChatRoom.server.security import verify_dummy_password
 
 
 class AuthTests(unittest.TestCase):
@@ -36,6 +38,49 @@ class AuthTests(unittest.TestCase):
         valid, message, _ = self.auth.login("aline", "contraseñaSegura")
         self.assertFalse(valid)
         self.assertIn("bloqueada", message)
+
+    def test_unknown_user_performs_dummy_pbkdf2(self):
+        with patch("ChatRoom.server.auth.verify_dummy_password") as verify_dummy:
+            valid, _, status = self.auth.login("missing", "incorrecta")
+
+        self.assertFalse(valid)
+        self.assertIsNone(status)
+        verify_dummy.assert_called_once_with("incorrecta", PBKDF2_ITERATIONS)
+
+    def test_dummy_verification_uses_pbkdf2_parameters(self):
+        with patch(
+            "ChatRoom.server.security.hashlib.pbkdf2_hmac",
+            return_value=b"x" * 32,
+        ) as derive:
+            result = verify_dummy_password("incorrecta", PBKDF2_ITERATIONS)
+
+        self.assertFalse(result)
+        algorithm, password, salt, iterations = derive.call_args.args
+        self.assertEqual(algorithm, "sha256")
+        self.assertEqual(password, b"incorrecta")
+        self.assertEqual(len(salt), 16)
+        self.assertEqual(iterations, PBKDF2_ITERATIONS)
+
+    def test_locked_user_still_performs_password_verification(self):
+        self.auth.register("aline", "contraseñaSegura")
+        user = self.database.get_user("aline")
+        locked_until = (
+            RealDateTime.now(timezone.utc) + timedelta(seconds=LOGIN_LOCK_SECONDS)
+        ).isoformat()
+        self.database.update_failed_attempts("aline", 5, locked_until)
+
+        with patch("ChatRoom.server.auth.verify_password") as verify:
+            valid, message, status = self.auth.login("aline", "incorrecta")
+
+        self.assertFalse(valid)
+        self.assertIn("bloqueada", message)
+        self.assertEqual(status, "locked")
+        verify.assert_called_once_with(
+            "incorrecta",
+            user["salt"],
+            user["password_hash"],
+            user["iterations"],
+        )
 
     def test_expired_lock_resets_failed_attempt_counter(self):
         self.auth.register("aline", "contraseñaSegura")
@@ -91,3 +136,16 @@ class AuthTests(unittest.TestCase):
         self.assertFalse(self.auth.validate_username("nombre con espacios"))
         self.assertTrue(self.auth.validate_username("aline_1"))
         self.assertFalse(self.auth.validate_password("short"))
+
+    def test_username_length_boundaries(self):
+        self.assertFalse(self.auth.validate_username("ab"))
+        self.assertTrue(self.auth.validate_username("abc"))
+        self.assertTrue(self.auth.validate_username("a" * 20))
+        self.assertFalse(self.auth.validate_username("a" * 21))
+
+    def test_password_length_boundaries(self):
+        self.assertFalse(self.auth.validate_password("a" * 7))
+        self.assertTrue(self.auth.validate_password("a" * 8))
+        self.assertTrue(self.auth.validate_password("a" * 64))
+        self.assertFalse(self.auth.validate_password("a" * 65))
+        self.assertTrue(self.auth.register("exact8", "a" * 8)[0])

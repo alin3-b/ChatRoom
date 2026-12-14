@@ -15,7 +15,24 @@ def print_message(message):
     if message_type == "SUCCESS":
         print(f"\n[OK] {message.get('message', '')}")
     elif message_type == "ERROR":
-        print(f"\n[ERROR {message.get('code')}] {message.get('message', '')}")
+        error_name = message.get("error")
+        label = f"{message.get('code')}"
+        if error_name:
+            label = f"{label} {error_name}"
+        print(f"\n[ERROR {label}] {message.get('message', '')}")
+        reason = message.get("reason")
+        if reason:
+            print(f"Motivo: {reason}")
+        details = message.get("details", [])
+        if isinstance(details, str):
+            details = [details]
+        elif not isinstance(details, list):
+            details = []
+        for detail in details:
+            print(f"- {detail}")
+        solution = message.get("solution")
+        if solution:
+            print(f"Solución: {solution}")
     elif message_type == "ROOM_LIST":
         print("\nSalas disponibles:")
         rooms = message.get("rooms", [])
@@ -32,7 +49,9 @@ def print_message(message):
     elif message_type == "SERVER_NOTICE":
         print(f"\n[SERVIDOR] {message.get('message', '')}")
     elif message_type == "CONNECTION_CLOSED":
-        print("\nConexión cerrada por el servidor.")
+        print("\n[CONEXIÓN CERRADA] Se perdió la conexión con el servidor.")
+        print("Causa: el servidor se detuvo o la conexión de red se interrumpió.")
+        print("Solución: verifica el servidor, la dirección IP, el puerto y el firewall; vuelve a conectar.")
 
 
 def wait_response(client, timeout=5):
@@ -61,6 +80,15 @@ def read_line(client, prompt):
             print("\r\033[K", end="")
             print_message(message)
             if message.get("type") == "CONNECTION_CLOSED":
+                return False
+        while True:
+            response = client.receive_one(timeout=0)
+            if not response:
+                break
+            received_event = True
+            print("\r\033[K", end="")
+            print_message(response)
+            if response.get("type") == "CONNECTION_CLOSED":
                 return False
         if received_event:
             print(f"\r\033[K{prompt}{''.join(characters)}", end="", flush=True)
@@ -132,6 +160,32 @@ def read_text(client, prompt):
     return text.strip() if text is not None else None
 
 
+def register_account(client):
+    username = read_text(client, "Usuario: ")
+    if username is None:
+        return False
+    password = getpass("Contraseña: ")
+
+    while True:
+        client.send_command(
+            "REGISTER",
+            {"username": username, "password": password},
+        )
+        response = wait_response(client)
+        if not response or response.get("type") != "ERROR":
+            return bool(response and response.get("type") == "SUCCESS")
+
+        error_name = response.get("error")
+        if error_name in ("INVALID_USERNAME", "USER_ALREADY_REGISTERED"):
+            username = read_text(client, "Nombre de usuario (corrige el valor): ")
+            if username is None:
+                return False
+        elif error_name == "INVALID_PASSWORD":
+            password = getpass("Contraseña (corrige el valor): ")
+        else:
+            return False
+
+
 def initial_menu(client):
     while True:
         print("\nCHATROOM")
@@ -143,12 +197,7 @@ def initial_menu(client):
             return False
         option = option.strip()
         if option == "1":
-            username = read_text(client, "Usuario: ")
-            if username is None:
-                return False
-            password = getpass("Contraseña: ")
-            client.send_command("REGISTER", {"username": username, "password": password})
-            wait_response(client)
+            register_account(client)
         elif option == "2":
             username = read_text(client, "Usuario: ")
             if username is None:

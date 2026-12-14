@@ -50,6 +50,19 @@ python3 -m ChatRoom.client.client
 
 Cada cliente tiene un hilo que sigue leyendo el socket mientras se escribe. Los mensajes y avisos entrantes se muestran durante la entrada y la línea escrita se conserva. Dentro de una sala, use `/salir` para abandonarla o `/desconectar` para cerrar el cliente.
 
+Los errores muestran una categoría, la causa, detalles y una sugerencia. Por ejemplo, una contraseña de 5 caracteres se rechaza indicando el rango de 8 a 64; un mensaje de más de 500 caracteres informa tanto el límite como la longitud recibida. Al registrar, el cliente vuelve a solicitar únicamente el campo inválido y conserva el otro.
+
+Otros errores frecuentes:
+
+- **Usuario ya registrado:** elige otro nombre o vuelve al menú para iniciar sesión.
+- **Credenciales incorrectas:** revisa usuario y contraseña; el mensaje no revela cuál de los dos falló.
+- **Sala inexistente:** consulta la lista o crea la sala.
+- **Intentos agotados:** espera los 60 segundos indicados antes de reintentar.
+- **No autenticado / no estás en una sala:** inicia sesión o entra a una sala antes de ejecutar la operación.
+- **Conexión cerrada:** comprueba que el servidor siga activo y revisa IP, puerto y firewall.
+
+Los códigos y sus respuestas JSON completas están en [docs/protocolo.md](docs/protocolo.md).
+
 Para especificar dirección y puerto explícitamente:
 
 ```bash
